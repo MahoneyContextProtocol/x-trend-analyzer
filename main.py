@@ -1,12 +1,9 @@
 #!/usr/bin/env python3
 """
 X Trend Analyzer & Content Researcher
-Main CLI and orchestrator.
+Main CLI and orchestrator. v1.1
 
-Usage examples:
-  python main.py --help
-  python main.py --worldwide
-  python main.py --country united-states --niche "cloud,aws,azure,kubernetes,ai" --output myreport.md
+See README.md for full usage and setup.
 """
 
 import argparse
@@ -14,6 +11,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -27,7 +25,7 @@ import matplotlib.pyplot as plt
 DEFAULT_NICHE_KEYWORDS = [
     "cloud", "kubernetes", "aws", "azure", "gcp", "google cloud", "multi-cloud",
     "devops", "terraform", "docker", "ai", "llm", "infrastructure", "serverless",
-    "platform engineering", "sre", "observability"
+    "platform engineering", "sre", "observability", "multi cloud"
 ]
 
 GETDAYTRENDS_BASE = "https://getdaytrends.com"
@@ -45,101 +43,101 @@ def ensure_dirs():
 def get_trends_url(country: str = None, worldwide: bool = False) -> str:
     if worldwide or not country:
         return GETDAYTRENDS_BASE + "/"
-    slug = country.lower().replace(" ", "-").replace("_", "-")
+    slug = re.sub(r'[^a-z0-9-]', '-', country.lower().strip())
     return f"{GETDAYTRENDS_BASE}/{slug}/"
 
 
 def fetch_trends(country: str = None, worldwide: bool = False, max_trends: int = 50) -> list[dict]:
-    """Fetch and parse trends from getdaytrends.com using BeautifulSoup."""
+    """Fetch and parse current trending topics from getdaytrends.com.
+    Robust parser for table-based layout with ranks and trend links.
+    """
     url = get_trends_url(country, worldwide)
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36"
+        )
     }
     try:
-        resp = requests.get(url, headers=headers, timeout=15)
+        resp = requests.get(url, headers=headers, timeout=20)
         resp.raise_for_status()
     except Exception as e:
-        print(f"Error fetching trends from {url}: {e}", file=sys.stderr)
+        print(f"[ERROR] Fetching {url}: {e}", file=sys.stderr)
         return []
 
     soup = BeautifulSoup(resp.text, "html.parser")
     trends = []
-
-    # Parse main trends table(s) - structure is table > tr > td with rank and <a> for trend
-    tables = soup.find_all("table")
-    rank = 0
     seen = set()
-    for table in tables:
+
+    # Primary parsing: look for tables containing trend data
+    for table in soup.find_all("table"):
         for row in table.find_all("tr"):
             tds = row.find_all("td")
             if len(tds) < 2:
                 continue
-            # Try to extract rank
-            try:
-                rank_text = tds[0].get_text(strip=True)
-                if rank_text.isdigit():
-                    rank = int(rank_text)
-                else:
-                    rank += 1
-            except:
-                rank += 1
-
-            # Trend name from anchor
-            a_tag = tds[1].find("a") if len(tds) > 1 else None
-            if a_tag:
-                name = a_tag.get_text(strip=True)
-                if name and name not in seen and len(name) > 1:
+            # Rank
+            rank = None
+            rank_text = tds[0].get_text(strip=True)
+            if rank_text.isdigit():
+                rank = int(rank_text)
+            # Trend name & link
+            a = tds[1].find("a", href=True)
+            if a:
+                name = a.get_text(strip=True)
+                href = a["href"]
+                if name and len(name) > 1 and name not in seen:
                     seen.add(name)
-                    trend_url = GETDAYTRENDS_BASE + a_tag.get("href", "")
+                    full_url = GETDAYTRENDS_BASE + href if href.startswith("/") else href
                     trends.append({
-                        "rank": rank,
+                        "rank": rank or len(trends) + 1,
                         "name": name,
-                        "url": trend_url,
+                        "url": full_url,
                         "source": "getdaytrends"
                     })
                     if len(trends) >= max_trends:
-                        break
-        if len(trends) >= max_trends:
-            break
+                        return trends
 
-    # Fallback or supplement with 'Most Tweeted' / other sections if needed
-    if not trends:
-        # Simple fallback: look for any prominent links with # or trend-like
-        for a in soup.find_all("a", href=re.compile(r"/trend/"))[:max_trends]:
+    # Fallback: any /trend/ links
+    if len(trends) < 10:
+        for a in soup.find_all("a", href=re.compile(r"/trend/")):
             name = a.get_text(strip=True)
-            if name and name not in seen:
+            if name and name not in seen and len(name) > 1:
                 seen.add(name)
-                trends.append({"rank": len(trends)+1, "name": name, "url": GETDAYTRENDS_BASE + a["href"], "source": "getdaytrends"})
+                full_url = GETDAYTRENDS_BASE + a["href"] if a["href"].startswith("/") else a["href"]
+                trends.append({
+                    "rank": len(trends) + 1,
+                    "name": name,
+                    "url": full_url,
+                    "source": "getdaytrends-fallback"
+                })
+                if len(trends) >= max_trends:
+                    break
 
     return trends[:max_trends]
 
 
 def score_relevance(trend_name: str, niche_keywords: list[str]) -> float:
-    """Simple relevance score based on keyword overlap (case insensitive)."""
     name_lower = trend_name.lower()
-    score = 0.0
-    for kw in niche_keywords:
-        if kw.lower() in name_lower:
-            score += 1.0
-    # Bonus for exact or strong matches
+    score = sum(1.0 for kw in niche_keywords if kw.lower() in name_lower)
     if any(kw.lower() == name_lower for kw in niche_keywords):
         score += 2.0
-    return round(score, 2)
+    return round(min(score, 5.0), 2)  # Cap for display
 
 
 def load_history(history_days: int = 7) -> pd.DataFrame:
-    """Load recent daily trend snapshots for recurring detection."""
     history_file = DATA_DIR / "trends_history.csv"
     if not history_file.exists():
         return pd.DataFrame(columns=["date", "rank", "name", "relevance"])
-    df = pd.read_csv(history_file)
-    df["date"] = pd.to_datetime(df["date"])
-    cutoff = datetime.now() - timedelta(days=history_days)
-    return df[df["date"] >= cutoff].copy()
+    try:
+        df = pd.read_csv(history_file)
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+        cutoff = datetime.now() - timedelta(days=history_days)
+        return df[df["date"] >= cutoff].dropna(subset=["date"]).copy()
+    except Exception:
+        return pd.DataFrame(columns=["date", "rank", "name", "relevance"])
 
 
 def save_daily_snapshot(trends: list[dict], niche_keywords: list[str]):
-    """Append today's trends to history CSV."""
     history_file = DATA_DIR / "trends_history.csv"
     today = datetime.now().strftime("%Y-%m-%d")
     records = []
@@ -152,190 +150,193 @@ def save_daily_snapshot(trends: list[dict], niche_keywords: list[str]):
         })
     new_df = pd.DataFrame(records)
     if history_file.exists():
-        old_df = pd.read_csv(history_file)
-        combined = pd.concat([old_df, new_df], ignore_index=True)
-        # Dedup by date + name
-        combined = combined.drop_duplicates(subset=["date", "name"], keep="last")
-        combined.to_csv(history_file, index=False)
+        try:
+            old_df = pd.read_csv(history_file)
+            combined = pd.concat([old_df, new_df], ignore_index=True)
+            combined = combined.drop_duplicates(subset=["date", "name"], keep="last")
+            combined.to_csv(history_file, index=False)
+        except Exception:
+            new_df.to_csv(history_file, index=False)
     else:
         new_df.to_csv(history_file, index=False)
 
 
 def detect_recurring_rising(history_df: pd.DataFrame, current_trends: list[dict], min_days: int = 2) -> list[dict]:
-    """Identify trends that appeared on multiple days or are rising in relevance."""
-    if history_df.empty:
+    if history_df.empty or "name" not in history_df.columns:
         return []
-    # Count appearances per name in history
-    counts = history_df.groupby("name").size().reset_index(name="days_appeared")
-    recurring = counts[counts["days_appeared"] >= min_days]["name"].tolist()
-
-    # Current top with high relevance
-    current_names = {t["name"] for t in current_trends}
-    rising = []
-    for name in recurring:
-        if name in current_names:
-            recent = history_df[history_df["name"] == name].tail(3)
-            if len(recent) >= 2:
-                rising.append({
+    try:
+        counts = history_df.groupby("name").size().reset_index(name="days_appeared")
+        recurring_names = counts[counts["days_appeared"] >= min_days]["name"].tolist()
+        current_names = {t["name"] for t in current_trends}
+        result = []
+        for name in recurring_names:
+            if name in current_names:
+                result.append({
                     "name": name,
-                    "days_appeared": int(counts[counts["name"] == name]["days_appeared"].values[0]),
-                    "note": "Recurring in top trends"
+                    "days_appeared": int(counts[counts["name"] == name]["days_appeared"].iloc[0]),
+                    "note": "Appeared on multiple recent days — strong recurring signal"
                 })
-    return rising[:10]
+        return result[:8]
+    except Exception:
+        return []
 
 
-def research_content(trend_name: str, max_results: int = 5) -> list[dict]:
-    """Use DuckDuckGo to find context, news, explanations for why it's trending."""
-    query = f"{trend_name} trending on X OR Twitter why OR news OR explained"
+def research_content(trend_name: str, max_results: int = 4) -> list[dict]:
+    query = f"why is {trend_name} trending on X Twitter" 
     results = []
     try:
         with DDGS() as ddgs:
-            for r in ddgs.text(query, max_results=max_results):
+            for r in ddgs.text(query, max_results=max_results, region="us-en"):
                 results.append({
                     "title": r.get("title", ""),
                     "href": r.get("href", ""),
-                    "body": r.get("body", "")[:200] + "..." if r.get("body") else ""
+                    "body": (r.get("body", "")[:180] + "...") if r.get("body") else ""
                 })
     except Exception as e:
-        print(f"Web research error for {trend_name}: {e}", file=sys.stderr)
+        print(f"[WARN] Research failed for '{trend_name}': {e}", file=sys.stderr)
     return results
 
 
 def generate_chart(trends: list[dict], output_path: Path):
-    """Generate a simple bar chart of top trends by rank (proxy for popularity)."""
     if not trends:
-        return
+        return False
     try:
-        names = [t["name"][:30] + ("..." if len(t["name"]) > 30 else "") for t in trends[:15]]
-        ranks = [t.get("rank", i+1) for i, t in enumerate(trends[:15])]
-        # Invert rank for visual 'height' (lower rank = higher bar)
-        heights = [51 - r for r in ranks]
+        top = trends[:12]
+        names = [t["name"][:28] + ("..." if len(t["name"]) > 28 else "") for t in top]
+        # Lower rank number = more popular -> taller bar
+        popularity = [max(1, 51 - t.get("rank", i+1)) for i, t in enumerate(top)]
 
-        plt.figure(figsize=(10, 6))
-        plt.barh(names[::-1], heights[::-1], color="#1DA1F2")  # X blue-ish
-        plt.xlabel("Popularity Proxy (higher = more trending)")
-        plt.title("Top X Trends Popularity Proxy")
+        fig, ax = plt.subplots(figsize=(11, 6))
+        colors = ["#1DA1F2" if score_relevance(t["name"], DEFAULT_NICHE_KEYWORDS) > 0 else "#657786" for t in top]
+        ax.barh(names[::-1], popularity[::-1], color=colors[::-1])
+        ax.set_xlabel("Relative Popularity (higher bar = hotter)")
+        ax.set_title("Top X Trends — Popularity Proxy (niche-relevant in blue)")
+        ax.invert_yaxis()
         plt.tight_layout()
-        plt.savefig(output_path, dpi=150, bbox_inches="tight")
-        plt.close()
-        print(f"Chart saved to {output_path}")
+        plt.savefig(output_path, dpi=140, bbox_inches="tight", facecolor="white")
+        plt.close(fig)
+        return True
     except Exception as e:
-        print(f"Chart generation failed: {e}", file=sys.stderr)
+        print(f"[WARN] Chart failed: {e}", file=sys.stderr)
+        return False
 
 
 def generate_report(trends: list[dict], niche_keywords: list[str], history_df: pd.DataFrame,
-                    recurring: list[dict], output_file: Path, country: str = "Worldwide"):
-    """Generate a rich Markdown report."""
+                    recurring: list[dict], output_file: Path, country_label: str):
     ensure_dirs()
-    chart_path = IMAGES_DIR / f"trends-chart-{datetime.now().strftime('%Y%m%d')}.png"
-    generate_chart(trends, chart_path)
+    chart_path = IMAGES_DIR / f"chart-{datetime.now().strftime('%Y%m%d-%H%M')}.png"
+    has_chart = generate_chart(trends, chart_path)
 
     lines = []
-    lines.append(f"# X Trends & Content Insights Report — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    lines.append(f"**Location**: {country} | **Niche focus**: {', '.join(niche_keywords[:8])}{'...' if len(niche_keywords) > 8 else ''}")
-    lines.append("")
-    lines.append("*Generated by automated X Trend Analyzer. Data from public sources.*")
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M UTC")
+    lines.append(f"# 📊 X Trends & Content Research Report — {ts}")
+    lines.append(f"**Scope**: {country_label}  |  **Niche**: {', '.join(niche_keywords[:6])}{'...' if len(niche_keywords)>6 else ''}")
+    lines.append("*Powered by automated analyzer • Data: public trend sources + web research*")
     lines.append("")
 
-    # Executive Summary
+    # Summary
     lines.append("## Executive Summary")
-    top_trend = trends[0]["name"] if trends else "N/A"
-    niche_count = sum(1 for t in trends if score_relevance(t["name"], niche_keywords) > 0)
-    lines.append(f"- **Top trend today**: {top_trend}")
-    lines.append(f"- **Niche-relevant trends found**: {niche_count} / {len(trends)}")
+    if trends:
+        lines.append(f"- **#1 Trend**: {trends[0]['name']}")
+    niche_hits = [t for t in trends if score_relevance(t['name'], niche_keywords) > 0]
+    lines.append(f"- **Niche-relevant trends**: {len(niche_hits)} highlighted (🔥 = high overlap with your keywords)")
     if recurring:
-        lines.append(f"- **Recurring highlights**: {len(recurring)} topics persisting across recent days (see below)")
+        lines.append(f"- **Recurring signals**: {len(recurring)} topics persisting — good for sustained content efforts")
     lines.append("")
 
-    # Top Trends Table
-    lines.append("## Top Trends")
-    lines.append("| Rank | Trend | Relevance to Niche | Link |")
-    lines.append("|------|-------|--------------------|------|")
-    for t in trends[:20]:
+    # Main table
+    lines.append("## 🔥 Top Trends Right Now")
+    lines.append("| # | Trend | Niche Relevance | Quick Actions |")
+    lines.append("|---|---|---|---|")
+    for t in trends[:15]:
         rel = score_relevance(t["name"], niche_keywords)
-        badge = "🔥 HIGH" if rel >= 2 else ("⭐ MED" if rel > 0 else "—")
-        link = f"[View on X](https://x.com/explore) | [Details]({t.get('url', '#')})"
-        lines.append(f"| {t.get('rank', '?')} | {t['name']} | {badge} ({rel}) | {link} |")
+        badge = "🔥 HIGH" if rel >= 2 else ("⭐ MED" if rel >= 1 else "—")
+        safe_name = urllib.parse.quote(t["name"])
+        x_search = f"https://x.com/search?q={safe_name}"
+        detail = t.get("url", "#")
+        lines.append(f"| {t.get('rank','?')} | **{t['name']}** | {badge} ({rel}) | [Search X]({x_search}) • [Details]({detail}) |")
     lines.append("")
 
-    # Niche Hotspots
-    niche_trends = sorted(
-        [t for t in trends if score_relevance(t["name"], niche_keywords) > 0],
-        key=lambda x: score_relevance(x["name"], niche_keywords),
-        reverse=True
-    )
-    if niche_trends:
-        lines.append("## 🔥 Niche Hotspots (Multi-Cloud / Tech Relevant)")
-        for t in niche_trends[:8]:
-            rel = score_relevance(t["name"], niche_keywords)
-            lines.append(f"- **{t['name']}** (relevance: {rel}) — [Search on X](https://x.com/search?q={requests.utils.quote(t['name'])})")
+    # Niche section
+    if niche_hits:
+        lines.append("## 🎯 Your Niche Hotspots (Multi-Cloud / Tech)")
+        for t in sorted(niche_hits, key=lambda x: score_relevance(x['name'], niche_keywords), reverse=True)[:7]:
+            rel = score_relevance(t['name'], niche_keywords)
+            safe = urllib.parse.quote(t['name'])
+            lines.append(f"- **{t['name']}** `{rel}` — [Search on X](https://x.com/search?q={safe})")
         lines.append("")
 
-    # Recurring / Rising
+    # Recurring
     if recurring:
-        lines.append("## 📈 Recurring & Rising Trends")
-        lines.append("These topics have appeared multiple times recently — strong signals for ongoing conversations.")
-        for r in recurring[:5]:
-            lines.append(f"- **{r['name']}** — {r.get('note', '')} (seen on ~{r.get('days_appeared', '?')} recent days)")
+        lines.append("## 📈 Recurring & Rising Topics")
+        lines.append("*These have shown staying power — excellent signals for deeper content or threads.*")
+        for r in recurring:
+            safe = urllib.parse.quote(r['name'])
+            lines.append(f"- **{r['name']}** — seen on ~{r['days_appeared']} recent days | [Search X](https://x.com/search?q={safe})")
         lines.append("")
 
-    # Content Research Deep Dive
-    lines.append("## 🔍 Content Research & Insights")
-    lines.append("For top trends, here's context from the web to help you create timely, relevant content.")
-    lines.append("")
-    for t in trends[:5]:
-        lines.append(f"### {t['rank']}. {t['name']}")
-        research = research_content(t["name"])
-        if research:
-            lines.append("**Related news & context:**")
-            for res in research[:3]:
-                lines.append(f"- [{res['title']}]({res['href']}) — {res['body']}")
-        else:
-            lines.append("_No specific web results found quickly. Try searching the trend name directly._")
-        # Content angles
-        lines.append("**💡 Content Angles for X / Threads:**")
-        lines.append(f"- Explain what {t['name']} means and why it's blowing up right now.")
-        lines.append(f"- Share your take as a multi-cloud expert: how does this relate to cloud infrastructure, DevOps, or AI?")
-        lines.append(f"- Poll your audience: 'Is {t['name']} the next big thing in tech?'")
-        lines.append(f"- Thread: Key takeaways from top posts about {t['name']} + your analysis.")
+    # Research
+    lines.append("## 🔬 Content Research & Creation Angles")
+    lines.append("Quick context + ready-to-use ideas tailored for a multi-cloud / tech voice.")
+    for idx, t in enumerate(trends[:4], 1):
+        lines.append(f"### {idx}. {t['name']}")
+        res_list = research_content(t["name"])
+        if res_list:
+            lines.append("**Web context & news:**")
+            for r in res_list:
+                lines.append(f"- [{r['title']}]({r['href']}) — {r['body']}")
+        lines.append("**💡 X Content Ideas:**")
+        lines.append(f"  • Break down *why* {t['name']} is trending and what it means for cloud infrastructure.")
+        lines.append(f"  • 'As someone in multi-cloud: here's how this trend connects to real-world platform engineering...'")
+        lines.append(f"  • Quick poll or 'hot take' thread on whether this will impact DevOps/AI workloads.")
+        lines.append(f"  • Curate top posts + add your unique analysis or prediction.")
         lines.append("")
 
     # Recommendations
-    lines.append("## ✅ Recommendations & Opportunities")
-    lines.append("- Engage early with top posts on these trends (reply thoughtfully, add unique multi-cloud perspective).")
-    lines.append("- Create content around niche-relevant or recurring topics for better reach.")
-    lines.append("- Monitor these for 2-3 days to see if they sustain (recurring signal = higher confidence).")
-    lines.append("- Use this report as input for your content calendar.")
+    lines.append("## ✅ Actionable Recommendations")
+    lines.append("1. **Engage today**: Reply to 3-5 high-engagement posts on the top 2-3 trends with thoughtful, niche-specific value.")
+    lines.append("2. **Create content**: Prioritize recurring or high-relevance niche trends for threads/posts — they have proven interest.")
+    lines.append("3. **Track over time**: Check tomorrow's report (or Git history) to see what sustains vs fades.")
+    lines.append("4. **Personalize**: Edit niche keywords in this script or CLI to better match your audience (e.g. add specific tools or verticals).")
     lines.append("")
 
-    # Footer
     lines.append("---")
-    lines.append("*Report generated automatically. Data scraped from public trend aggregators. For production use consider official X API or Apify.*")
-    lines.append(f"*Next run suggestion: tomorrow or set up the GitHub Action workflow.*")
+    lines.append("*This report was generated automatically by your X Trend Analyzer. Scraped data for personal use.*")
+    if has_chart:
+        rel_path = chart_path.relative_to(REPORTS_DIR.parent)
+        lines.append(f"![Trends Chart]({rel_path})")
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
     output_file.write_text("\n".join(lines), encoding="utf-8")
-    print(f"Report saved to {output_file}")
-    if chart_path.exists():
-        print(f"  Includes chart: {chart_path}")
+    print(f"✅ Report written: {output_file}")
+    if has_chart:
+        print(f"   📈 Chart included: {chart_path}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Automated X Trend Analyzer & Content Researcher")
-    parser.add_argument("--country", type=str, default="united-states", help="Country slug e.g. united-states, india, brazil (see getdaytrends.com)")
-    parser.add_argument("--worldwide", action="store_true", help="Fetch worldwide trends instead of country")
-    parser.add_argument("--niche", type=str, default=",".join(DEFAULT_NICHE_KEYWORDS), help="Comma-separated niche keywords for relevance scoring")
-    parser.add_argument("--max-trends", type=int, default=30, help="Max trends to fetch")
-    parser.add_argument("--history-days", type=int, default=7, help="Days of history to load for recurring detection")
-    parser.add_argument("--output", type=str, default=None, help="Output Markdown file path (default: reports/daily-YYYY-MM-DD.md)")
-    parser.add_argument("--min-recurring-days", type=int, default=2, help="Min days a trend must appear to be 'recurring'")
+    parser = argparse.ArgumentParser(
+        description="Automated recurring X (Twitter) trend analyzer and content researcher",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Examples:
+  python main.py --country united-states
+  python main.py --worldwide --niche "ai,llm,cloud" --output reports/ai-trends.md
+  python main.py --country india --history-days 14
+"""
+    )
+    parser.add_argument("--country", default="united-states", help="getdaytrends.com country slug (united-states, united-kingdom, india, etc.)")
+    parser.add_argument("--worldwide", action="store_true", help="Use worldwide trends")
+    parser.add_argument("--niche", default=",".join(DEFAULT_NICHE_KEYWORDS),
+                        help="Comma separated keywords to score relevance against your niche")
+    parser.add_argument("--max-trends", type=int, default=25, help="How many trends to include")
+    parser.add_argument("--history-days", type=int, default=7, help="Look back this many days for recurring detection")
+    parser.add_argument("--output", help="Custom output .md path")
+    parser.add_argument("--min-recurring-days", type=int, default=2)
     args = parser.parse_args()
 
     ensure_dirs()
-
     niche_keywords = [k.strip() for k in args.niche.split(",") if k.strip()]
 
-    print(f"Fetching trends for {'Worldwide' if args.worldwide else args.country}...")
+    print(f"📡 Fetching trends ({'Worldwide' if args.worldwide else args.country})...")
     trends = fetch_trends(
         country=None if args.worldwide else args.country,
         worldwide=args.worldwide,
@@ -343,28 +344,20 @@ def main():
     )
 
     if not trends:
-        print("No trends fetched. Check internet or site structure. Exiting.", file=sys.stderr)
+        print("❌ No trends retrieved. Possible network/site change. Try --worldwide or check getdaytrends.com manually.", file=sys.stderr)
         sys.exit(1)
 
-    print(f"Fetched {len(trends)} trends.")
+    print(f"✅ {len(trends)} trends loaded.")
 
-    # Save snapshot for history
     save_daily_snapshot(trends, niche_keywords)
-
-    # Load history and detect recurring
     history_df = load_history(args.history_days)
     recurring = detect_recurring_rising(history_df, trends, args.min_recurring_days)
 
-    # Output path
-    if args.output:
-        out_path = Path(args.output)
-    else:
-        out_path = REPORTS_DIR / f"daily-{datetime.now().strftime('%Y-%m-%d')}.md"
-
+    out_path = Path(args.output) if args.output else (REPORTS_DIR / f"daily-{datetime.now().strftime('%Y-%m-%d')}.md")
     country_label = "Worldwide" if args.worldwide else args.country.replace("-", " ").title()
-    generate_report(trends, niche_keywords, history_df, recurring, out_path, country_label)
 
-    print("\nDone! Open the report in your editor or GitHub for best viewing.")
+    generate_report(trends, niche_keywords, history_df, recurring, out_path, country_label)
+    print("\n🎉 Done. View the Markdown report for full insights and visuals.")
 
 
 if __name__ == "__main__":
