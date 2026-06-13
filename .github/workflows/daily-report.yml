@@ -1,0 +1,52 @@
+name: Daily X Trends Report
+
+on:
+  schedule:
+    # Run daily at 09:00 UTC. Adjust cron as needed (e.g. for your timezone).
+    # See https://crontab.guru/ for help. GitHub Actions uses UTC.
+    - cron: '0 9 * * *'
+  workflow_dispatch:  # Allow manual trigger from Actions tab
+
+jobs:
+  generate-report:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # Needed to commit reports back to repo
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0  # For history if needed
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+        cache: 'pip'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install -r requirements.txt
+
+    - name: Create reports directory
+      run: mkdir -p reports/images data
+
+    - name: Generate daily trends report (US + multi-cloud niche)
+      run: |
+        python main.py \
+          --country united-states \
+          --niche "cloud,kubernetes,aws,azure,gcp,devops,ai,terraform,docker,multi-cloud,infrastructure,serverless" \
+          --history-days 7 \
+          --output reports/daily-$(date +%Y-%m-%d).md
+
+    - name: Commit and push report
+      run: |
+        git config user.name "github-actions[bot]"
+        git config user.email "github-actions[bot]@users.noreply.github.com"
+        git add reports/ data/ || true
+        git diff --cached --quiet || git commit -m "chore: daily X trends report $(date +%Y-%m-%d) [skip ci]"
+        git push
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
